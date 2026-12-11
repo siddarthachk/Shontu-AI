@@ -85,7 +85,7 @@ def test_bulk_scheme_mapping_updates_every_related_folio_and_status_counts(clien
     )
     assert target["review_status"] == "needs_mapping"
     assert target["folio_count"] == 1
-    assert before["status_summary"]["unmapped_folios"] == 1
+    assert before["status_summary"]["unmapped_folios"] == 14
 
     response = client.post(
         "/api/v1/benchmark-mappings/bulk",
@@ -99,13 +99,13 @@ def test_bulk_scheme_mapping_updates_every_related_folio_and_status_counts(clien
 
     assert payload["updated_schemes"] == 1
     assert payload["updated_folios"] == 1
-    assert payload["previous_unmapped_folios"] == 1
-    assert payload["unmapped_folios"] == 0
+    assert payload["previous_unmapped_folios"] == 14
+    assert payload["unmapped_folios"] == 13
     assert payload["folios_moved_out_of_unmapped"] == 1
     assert payload["status_summary"]["total_schemes"] == 14
     assert payload["status_summary"]["mapped_schemes"] == 14
     assert payload["status_summary"]["unmapped_schemes"] == 0
-    assert payload["status_summary"]["unmapped_folios"] == 0
+    assert payload["status_summary"]["unmapped_folios"] == 13
 
     updated = mapping_named(client, "Apex Unknown Sector Fund")
     assert updated["benchmark_name"] == "Nifty Smallcap 250 TRI"
@@ -196,7 +196,7 @@ def test_keyword_rule_previews_then_applies_at_scheme_level(client):
     assert rule["matched_schemes"][0]["scheme_name"] == "Apex Unknown Sector Fund"
     assert "contains 'Unknown'" in rule["rule"]
     assert rule["can_apply"] is True
-    assert before["status_summary"]["unmapped_folios"] == 1
+    assert before["status_summary"]["unmapped_folios"] == 14
 
     applied = client.post(
         "/api/v1/benchmark-mappings/keyword",
@@ -211,7 +211,7 @@ def test_keyword_rule_previews_then_applies_at_scheme_level(client):
     assert payload["updated_schemes"] == 1
     assert payload["updated_folios"] == 1
     assert payload["folios_moved_out_of_unmapped"] == 1
-    assert payload["unmapped_folios"] == 0
+    assert payload["unmapped_folios"] == 13
     assert mapping_named(client, "Apex Unknown Sector Fund")["benchmark_name"] == (
         "Nifty Healthcare TRI"
     )
@@ -511,7 +511,8 @@ def test_bulk_mapping_220_folios_keeps_graph_consistent(client):
     assert before["status_summary"]["total_folios"] == 220
     assert before["status_summary"]["needs_review_schemes"] == 13
     assert before["status_summary"]["unmapped_schemes"] == 1
-    assert before["status_summary"]["unmapped_folios"] == 15
+    # New logic: unmapped = all folios without reviewed mapping (needs_review + needs_mapping)
+    assert before["status_summary"]["unmapped_folios"] == 220
 
     scheme_ids = [item["scheme_id"] for item in before["mappings"]]
     response = client.post(
@@ -526,6 +527,8 @@ def test_bulk_mapping_220_folios_keeps_graph_consistent(client):
     assert payload["updated_schemes"] == 14
     assert payload["updated_folios"] == 220
     assert payload["summary"]["reviewed"] == 14
+    # After bulk mapping all to reviewed, no unmapped folios remain
+    assert payload["unmapped_folios"] == 0
 
     graph = client.get("/api/v1/benchmark-graph").json()
     # 220 folios across 100 clients in the large import

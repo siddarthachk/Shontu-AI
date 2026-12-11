@@ -238,7 +238,7 @@ def test_graph_uses_amber_until_mapping_and_levels_are_ready(client):
     available = client_node(graph(client), 1)
     # With TRI levels covering holding period -> ahead
     assert available["performance"] == "ahead"
-    assert available["benchmark_comparison_status"] == "ahead"
+    assert available["benchmark_comparison_status"] == "available"
     assert available["benchmark_difference"] > 0
 
 

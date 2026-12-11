@@ -1,15 +1,3 @@
-"""Read-only benchmark cluster graph for the dashboard.
-
-Groups folios by their assigned benchmark. Each benchmark becomes one primary
-cluster with aggregated metrics and folio-level drill-down.
-
-Special clusters:
-- "Unmapped": folios whose scheme has no reviewed benchmark mapping (Other / Unmapped, null, or needs_mapping)
-- "No Valuation": folios with reviewed mapping but no client PortfolioValuation
-- "Insufficient History": folios with valuation but no usable transaction history or holding period
-- "Data Not Available": folios with reviewed mapping, valuation, holding period, but missing TRI data
-"""
-
 from __future__ import annotations
 
 from statistics import fmean
@@ -42,6 +30,15 @@ FolioPrimaryStatus = Literal[
     "ahead",
     "behind",
     "in_line",
+]
+
+# Availability status (separate from performance)
+FolioAvailabilityStatus = Literal[
+    "unmapped",
+    "no_valuation",
+    "insufficient_history",
+    "data_not_available",
+    "available",
 ]
 
 
@@ -114,12 +111,12 @@ def _classify_folio(
     valuation: PortfolioValuation | None,
     benchmark_levels: dict[str, dict[date, float]],
     valuation_date: date,
-) -> tuple[FolioPrimaryStatus, str | None, float | None, str | None, str | None]:
+) -> tuple[FolioAvailabilityStatus, str | None, float | None, str | None, str | None, str | None]:
     """
-    Classify a folio into exactly one primary status.
+    Classify a folio into exactly one availability status.
     
     Returns:
-        (primary_status, benchmark_return, benchmark_difference, comparison_note, comparison_method)
+        (availability_status, benchmark_return, benchmark_difference, comparison_note, comparison_method, holding_period_source)
     """
     scheme = folio.scheme
     client = folio.client
@@ -137,21 +134,21 @@ def _classify_folio(
 
     # 1. UNMAPPED
     if not mapping or not benchmark_name or benchmark_name == DEFAULT_BENCHMARK or mapping_status == "needs_mapping":
-        return "unmapped", None, None, "No benchmark mapping", None
+        return "unmapped", None, None, "No benchmark mapping", None, None
 
     # 2. NO VALUATION
     if not folio.client_id or not valuation:
-        return "no_valuation", None, None, "No client PortfolioValuation", None
+        return "no_valuation", None, None, "No client PortfolioValuation", None, None
 
     # 3. INSUFFICIENT HISTORY
     # - No usable transaction history
     # - OR holding period cannot be determined
     if not folio.transactions:
-        return "insufficient_history", None, None, "No transaction history", None
+        return "insufficient_history", None, None, "No transaction history", None, None
     if not any(t.transaction_type in ("buy", "switch_in", "purchase", "sip") for t in folio.transactions):
-        return "insufficient_history", None, None, "No purchase/SIP/switch-in transaction", None
+        return "insufficient_history", None, None, "No purchase/SIP/switch-in transaction", None, None
     if holding_days is None:
-        return "insufficient_history", None, None, "Holding period not available", None
+        return "insufficient_history", None, None, "Holding period not available", None, None
 
     # 4. DATA NOT AVAILABLE
     # - Valuation exists, holding period usable
@@ -159,7 +156,7 @@ def _classify_folio(
     # - OR TRI data does not cover required holding period through comparison_end_date
     levels = benchmark_levels.get(normalized_benchmark, {})
     if not levels:
-        return "data_not_available", None, None, "No TRI levels for benchmark", None
+        return "data_not_available", None, None, "No TRI levels for benchmark", None, "valuation"
 
     sorted_dates = sorted(levels.keys())
     latest_tri_date = sorted_dates[-1]
@@ -177,17 +174,16 @@ def _classify_folio(
     # Check if TRI data covers the required period through comparison_end_date
     if sorted_dates[0] > comparison_start_date or sorted_dates[-1] < comparison_end_date:
         # TRI data doesn't cover the required period through comparison_end_date
-        return "data_not_available", None, None, "TRI data does not cover holding period through comparison end date", None
+        return "data_not_available", None, None, "TRI data does not cover holding period through comparison end date", None, "valuation"
 
     # TRI covers the required period through comparison_end_date
     from_date = comparison_end_date - timedelta(days=holding_days)
     to_date = comparison_end_date
 
-    # 5. AHEAD / BEHIND / IN LINE
-    # All conditions met - calculate benchmark comparison to comparison_end_date
+    # 5. AVAILABLE - calculate benchmark comparison
     cagr, note = _calculate_benchmark_cagr(levels, from_date, to_date)
     if cagr is None:
-        return "data_not_available", None, None, note, None
+        return "data_not_available", None, None, note, None, "valuation"
 
     # Use client's valuation CAGR directly (annualized return from PortfolioValuation)
     # This covers the period: valuation_date - avg_holding_days to valuation_date
@@ -195,18 +191,18 @@ def _classify_folio(
     client_return = float(valuation.cagr) if valuation.cagr is not None else None
     
     if client_return is None:
-        return "data_not_available", None, None, "Client return not available", None
+        return "data_not_available", None, None, "Client return not available", None, "valuation"
 
     benchmark_return = cagr
     benchmark_difference = round(client_return - cagr, 2)
     comparison_method = "point_to_point"
 
     if benchmark_difference > 0.5:
-        return "ahead", benchmark_return, benchmark_difference, None, comparison_method
+        return "available", benchmark_return, benchmark_difference, None, comparison_method, "valuation"
     elif benchmark_difference < -0.5:
-        return "behind", benchmark_return, benchmark_difference, None, comparison_method
+        return "available", benchmark_return, benchmark_difference, None, comparison_method, "valuation"
     else:
-        return "in_line", benchmark_return, benchmark_difference, None, comparison_method
+        return "available", benchmark_return, benchmark_difference, None, comparison_method, "valuation"
 
 
 def _folio_node(
@@ -226,17 +222,50 @@ def _folio_node(
 
     # Get folio value from PortfolioValuation (client-level, we'll proportionally allocate)
     current_value = float(folio.aum) if folio.aum is not None else None
-    invested_amount = None  # Would need transaction history to compute accurately
 
     # Determine holding period from PortfolioValuation (client-level, correct)
     holding_days = valuation.avg_holding_days if valuation and valuation.avg_holding_days else None
 
+    # Compute invested_amount, gross_invested, first_investment_date from transactions
+    invested_amount = None
+    gross_invested = None
+    first_investment_date = None
+    if folio.transactions:
+        buy_flows = [
+            t for t in folio.transactions
+            if t.transaction_type in ("purchase", "sip", "switch_in")
+            and t.amount is not None
+            and t.transaction_date is not None
+        ]
+        if buy_flows:
+            invested_amount = sum(float(t.amount) for t in buy_flows if t.amount is not None and t.amount > 0)
+            gross_invested = invested_amount
+            first_dates = [t.transaction_date for t in buy_flows if t.transaction_date is not None]
+            if first_dates:
+                first_investment_date = min(first_dates)
+
     # Determine primary status and benchmark comparison
-    primary_status, benchmark_return, benchmark_difference, comparison_note, comparison_method = _classify_folio(
+    availability_status, benchmark_return, benchmark_difference, comparison_note, comparison_method, holding_period_source = _classify_folio(
         folio, valuation, benchmark_levels, valuation_date
     )
 
-    # Build node with primary status and detailed info
+    # Compute missing dates for TRI coverage
+    missing_dates = []
+    if benchmark_name and normalized_benchmark and benchmark_levels:
+        levels = benchmark_levels.get(normalized_benchmark, {})
+        if levels and folio.transactions and holding_days:
+            comparison_end_date = min(valuation_date, max(levels.keys()))
+            comparison_start_date = comparison_end_date - timedelta(days=holding_days)
+            available_dates = set(levels.keys())
+            for t in folio.transactions:
+                if t.transaction_type in ("purchase", "sip", "switch_in") and t.transaction_date:
+                    if t.transaction_date not in available_dates:
+                        missing_dates.append(t.transaction_date.isoformat())
+            if valuation_date not in available_dates:
+                missing_dates.append(valuation_date.isoformat())
+    missing_dates = sorted(set(missing_dates))
+
+    # Build node with availability status and detailed info
     return {
         "id": f"folio:{folio.id}",
         "folio_id": folio.id,
@@ -248,23 +277,30 @@ def _folio_node(
         "benchmark_status": mapping_status,
         "aum": float(folio.aum) if folio.aum is not None else None,
         "invested_amount": invested_amount,
-        "gross_invested": invested_amount,
+        "gross_invested": gross_invested,
         "holding_period": holding_days,
-        "first_investment_date": None,  # Would need transaction history
+        "first_investment_date": first_investment_date.isoformat() if first_investment_date else None,
         "value_date": folio.value_date.isoformat() if folio.value_date else None,
         "absolute_return": float(valuation.absolute_return) if valuation and valuation.absolute_return is not None else None,
         "xirr": float(valuation.cagr) if valuation and valuation.cagr is not None else None,
         "benchmark_return": benchmark_return,
         "benchmark_return_type": "cagr" if benchmark_return is not None else None,
-        "benchmark_xirr": benchmark_return,
+        "benchmark_xirr": None,
         "folio_comparison_return": float(valuation.cagr) if valuation and valuation.cagr is not None else None,
         "benchmark_difference": benchmark_difference,
-        "benchmark_comparison_status": primary_status,
+        "benchmark_comparison_status": availability_status,
+        "benchmark_availability_status": availability_status,
+        "holding_period_source": holding_period_source,
         "benchmark_comparison_method": comparison_method,
         "benchmark_comparison_note": comparison_note,
-        "benchmark_missing_dates": [],
-        "benchmark_missing_date_count": 0,
-        "performance": primary_status,
+        "benchmark_missing_dates": missing_dates,
+        "benchmark_missing_date_count": len(missing_dates),
+        "performance": (
+            "ahead" if availability_status == "available" and benchmark_difference and benchmark_difference > 0.5
+            else "behind" if availability_status == "available" and benchmark_difference and benchmark_difference < -0.5
+            else "in_line" if availability_status == "available" and benchmark_difference is not None
+            else availability_status
+        ),
     }
 
 

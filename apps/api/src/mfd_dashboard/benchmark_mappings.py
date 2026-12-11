@@ -88,7 +88,8 @@ def _unmapped_folio_count(db: Session) -> int:
     """Count folios whose scheme has no reviewed, real benchmark."""
 
     mapped_schemes = select(SchemeBenchmark.scheme_id).where(
-        SchemeBenchmark.benchmark_name != DEFAULT_BENCHMARK
+        SchemeBenchmark.benchmark_name != DEFAULT_BENCHMARK,
+        SchemeBenchmark.status == "reviewed",
     )
     count = db.scalar(
         select(func.count(Folio.id)).where(
@@ -243,7 +244,7 @@ def _status_summary(mappings: list[dict[str, Any]]) -> dict[str, Any]:
     mapped_folios = sum(
         int(item["folio_count"])
         for item in mappings
-        if item["review_status"] != "needs_mapping"
+        if item["review_status"] == "reviewed"
     )
     needs_review_folios = sum(
         int(item["folio_count"])
@@ -253,7 +254,7 @@ def _status_summary(mappings: list[dict[str, Any]]) -> dict[str, Any]:
     unmapped_folios = sum(
         int(item["folio_count"])
         for item in mappings
-        if item["review_status"] == "needs_mapping"
+        if item["review_status"] != "reviewed"
     )
     suggested = [
         item
@@ -368,7 +369,8 @@ def _finish_change(
     before_unmapped_folios: int,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    db.commit()
+    db.flush()
+    db.expire_all()
     payload = list_benchmark_mappings(db)
     after_unmapped = _unmapped_folio_count(db)
     payload.update(
@@ -384,6 +386,7 @@ def _finish_change(
     )
     if extra:
         payload.update(extra)
+    db.commit()
     return payload
 
 
@@ -815,13 +818,18 @@ def _read_mapping_file(
         raise ValueError("The mapping file must be a .csv or .xlsx file.")
 
     if suffix == ".csv":
-        try:
-            text = content.decode("utf-8-sig")
-        except UnicodeDecodeError as exc:
+        text = None
+        for encoding in ("utf-8-sig", "utf-8", "latin-1", "cp1252"):
+            try:
+                text = content.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                continue
+        if text is None:
             raise ValueError(
-                "The CSV mapping file is not valid UTF-8. Export it again or save "
-                "it as UTF-8 CSV."
-            ) from exc
+                "The CSV mapping file could not be decoded. "
+                "Supported encodings: UTF-8, Latin-1, CP1252."
+            )
         all_rows = list(csv.reader(io.StringIO(text, newline="")))
         sheet_name = "CSV"
         detected_format = "csv"
@@ -947,12 +955,16 @@ def preview_mapping_import(
         scheme: Scheme | None = None
         if scheme_id_text:
             try:
-                scheme_id = int(float(scheme_id_text))
+                # Parse as int directly to avoid float overflow (e.g., "1e309")
+                # Reject scientific notation and floats
+                if any(c in scheme_id_text for c in ".eE"):
+                    raise ValueError
+                scheme_id = int(scheme_id_text)
             except ValueError:
                 add_error(
                     row_number,
                     "scheme_id",
-                    f"Scheme ID '{scheme_id_text}' is not a number.",
+                    f"Scheme ID '{scheme_id_text}' is not a valid integer.",
                 )
                 continue
             scheme = schemes_by_id.get(scheme_id)

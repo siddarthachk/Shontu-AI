@@ -244,11 +244,13 @@ export interface FolioRow {
   xirr: number | null;
   benchmark_xirr: number | null;
   benchmark_return: number | null;
-  benchmark_return_type: "absolute" | "xirr" | null;
+  benchmark_return_type: "cagr" | "absolute" | "xirr" | null;
   folio_comparison_return: number | null;
   benchmark_difference: number | null;
   benchmark_current_value: number | null;
   benchmark_comparison_status: string;
+  benchmark_availability_status: string;
+  holding_period_source: "transactions" | "valuation" | null;
   benchmark_comparison_method: "point_to_point" | "cash_flow_xirr" | null;
   benchmark_comparison_note: string | null;
   benchmark_missing_dates: string[];
@@ -623,6 +625,7 @@ export type FolioPrimaryStatus =
   | "no_valuation"
   | "insufficient_history"
   | "data_not_available"
+  | "available"
   | "ahead"
   | "behind"
   | "in_line";
@@ -645,11 +648,13 @@ export interface BenchmarkGraphFolio {
   absolute_return: number | null;
   xirr: number | null;
   benchmark_return: number | null;
-  benchmark_return_type: "absolute" | "xirr" | null;
+  benchmark_return_type: "cagr" | "absolute" | "xirr" | null;
   benchmark_xirr: number | null;
   folio_comparison_return: number | null;
   benchmark_difference: number | null;
   benchmark_comparison_status: FolioPrimaryStatus;
+  benchmark_availability_status: FolioPrimaryStatus;
+  holding_period_source: "transactions" | "valuation" | null;
   benchmark_comparison_method: "point_to_point" | "cash_flow_xirr" | null;
   benchmark_comparison_note: string | null;
   benchmark_missing_dates: string[];
@@ -920,10 +925,12 @@ export interface FolioDetail {
   absolute_return: number | null;
   xirr: number | null;
   benchmark_return: number | null;
-  benchmark_return_type: "absolute" | "xirr" | null;
+  benchmark_return_type: "cagr" | "absolute" | "xirr" | null;
   benchmark_xirr: number | null;
   benchmark_difference: number | null;
   benchmark_comparison_status: string;
+  benchmark_availability_status: string;
+  holding_period_source: "transactions" | "valuation" | null;
   benchmark_comparison_method: "point_to_point" | "cash_flow_xirr" | null;
   benchmark_comparison_note: string | null;
   benchmark_missing_dates?: string[];

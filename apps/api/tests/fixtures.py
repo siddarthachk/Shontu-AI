@@ -73,19 +73,28 @@ def portfolio_xlsx(
     *,
     report_date: str | None = "27-10-2026",
     total_current: str | None = "24000",
+    include_holding_days: bool = True,
+    holding_days: str = "1000",
 ) -> bytes:
-    rows = rows or [
-        ("C001", "", "Alice Example", "150", "12000", "15000", "3000", "25.00", "12.00", "1000", "10", "0"),
-        ("C002", "", "Bob Example", "0", "7000", "7000", "0", "0.00", "0.00", "0", "0", "0"),
-        ("C900", "", "Unmatched Example", "10", "2000", "2000", "0", "0.00", "0.00", "100", "0", "0"),
-    ]
+    data_rows: Iterable[Iterable[object]]
+    if rows is None:
+        default_rows = [
+            ("C001", "", "Alice Example", "150", "12000", "15000", "3000", "25.00", "12.00", holding_days, "10", "0"),
+            ("C002", "", "Bob Example", "0", "7000", "7000", "0", "0.00", "0.00", "0", "0", "0"),
+            ("C900", "", "Unmatched Example", "10", "2000", "2000", "0", "0.00", "0.00", "100", "0", "0"),
+        ]
+        if not include_holding_days:
+            default_rows = [tuple([*row[:9], *row[10:]]) for row in default_rows]
+        data_rows = default_rows
+    else:
+        data_rows = rows
     title_rows: list[tuple[object, ...]] = [
         ("Portfolio Valuation Report",),
         ("Mutual fund portfolio snapshot",),
     ]
     if report_date is not None:
         title_rows.append((f"Report printed on: {report_date}",))
-    headers = (
+    header_columns = [
         "IWELL CODE",
         "IWELL CODE2",
         "CLIENT NAME",
@@ -98,10 +107,15 @@ def portfolio_xlsx(
         "AVG HOLDING DAYS",
         "ONE DAY CHANGE",
         "DIVIDEND",
-    )
-    all_rows = [*title_rows, headers, *rows]
+    ]
+    if not include_holding_days:
+        header_columns = [*header_columns[:9], *header_columns[10:]]
+    all_rows = [*title_rows, tuple(header_columns), *data_rows]
     if total_current is not None:
-        all_rows.append(("", "", "Total", "", "", total_current, "", "", "", "", "", ""))
+        total_row = ["", "", "Total", "", "", total_current, "", "", "", "", "", ""]
+        if not include_holding_days:
+            total_row = [*total_row[:9], *total_row[10:]]
+        all_rows.append(tuple(total_row))
     return _workbook_bytes(all_rows, "Portfolio Valuation")
 
 
@@ -296,3 +310,13 @@ def three_files(
         "folios": ("Folios.xlsx", folios or folios_xlsx()),
         "portfolio": ("PortfolioValuationReportMF.xlsx", portfolio or portfolio_xlsx()),
     }
+
+
+def four_files_without_holding_days(
+    *,
+    transactions: bytes | None = None,
+) -> dict[str, tuple[str, bytes]]:
+    return four_files(
+        portfolio=portfolio_xlsx(include_holding_days=False),
+        transactions=transactions,
+    )

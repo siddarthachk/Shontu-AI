@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from datetime import date, datetime, timedelta
 from typing import Optional
@@ -262,7 +263,15 @@ class NseTriFetcher:
         if isinstance(payload, dict):
             payload = payload.get("d", [])
             if isinstance(payload, str):
-                payload = json.loads(payload) if payload.strip() else []
+                if not payload.strip():
+                    payload = []
+                else:
+                    try:
+                        payload = json.loads(payload)
+                    except ValueError as exc:
+                        raise TriFetchError(
+                            "NSE returned malformed nested JSON"
+                        ) from exc
 
         if not isinstance(payload, list):
             raise TriFetchError("Unexpected NSE payload shape")
@@ -286,9 +295,12 @@ class NseTriFetcher:
             return None
 
         try:
-            return parsed_date, float(str(raw_value).replace(",", ""))
+            value = float(str(raw_value).replace(",", ""))
         except ValueError:
             return None
+        if not math.isfinite(value) or value <= 0:
+            return None
+        return parsed_date, value
 
 
 def fetch_tri_for_benchmarks(

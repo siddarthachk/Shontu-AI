@@ -39,7 +39,8 @@ type PerformanceFilter =
   | "data_not_available"
   | "no_valuation"
   | "insufficient_history"
-  | "unmapped";
+  | "unmapped"
+  | "available";
 
 function SummaryCard({
   label,
@@ -103,6 +104,8 @@ function performanceFilterLabel(filter: PerformanceFilter): string {
       return "Behind";
     case "in_line":
       return "In line";
+    case "available":
+      return "Available";
     case "data_not_available":
       return "Data Not Available";
     case "no_valuation":
@@ -520,26 +523,29 @@ export default function BenchmarkGraphClient() {
                     value={query}
                   />
                 </label>
-                <label className="block min-w-[220px]">
-                  <span className="eyebrow">Performance Sector</span>
-                  <select
-                    aria-label="Filter by performance sector"
-                    className="field mt-1.5 w-full px-3 py-2.5 text-sm"
-                    onChange={(event) =>
-                      setPerformanceFilter(
-                        event.target.value as PerformanceFilter,
-                      )
-                    }
-                    value={performanceFilter}
-                  >
-                    <option value="all">All</option>
-                    <option value="outperforming">Outperforming</option>
-                    <option value="underperforming">Underperforming</option>
-                    <option value="in_line">In line</option>
-                    <option value="not_available">Not available</option>
-                    <option value="needs_review">Needs review</option>
-                  </select>
-                </label>
+              <label className="block min-w-[220px]">
+                <span className="eyebrow">Performance Sector</span>
+                <select
+                  aria-label="Filter by performance sector"
+                  className="field mt-1.5 w-full px-3 py-2.5 text-sm"
+                  onChange={(event) =>
+                    setPerformanceFilter(
+                      event.target.value as PerformanceFilter,
+                    )
+                  }
+                  value={performanceFilter}
+                >
+                  <option value="all">All</option>
+                  <option value="ahead">Ahead</option>
+                  <option value="behind">Behind</option>
+                  <option value="in_line">In line</option>
+                  <option value="available">Available</option>
+                  <option value="data_not_available">Data Not Available</option>
+                  <option value="no_valuation">No Valuation</option>
+                  <option value="insufficient_history">Insufficient History</option>
+                  <option value="unmapped">Unmapped</option>
+                </select>
+              </label>
               </div>
 
               <div className="flex flex-wrap items-center gap-2 border-t border-warm-100/10 pt-3 text-xs text-parchment-400">

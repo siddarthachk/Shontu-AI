@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from openpyxl import load_workbook
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from mfd_dashboard.db.models import BenchmarkLevel
@@ -546,6 +546,25 @@ def import_benchmark_levels(
     }
 
 
+def _refresh_fetch_ranges(
+    required_from: date,
+    to_date: date,
+    earliest: date | None,
+    latest: date | None,
+) -> list[tuple[date, date]]:
+    """Return the date ranges that still need to be fetched."""
+
+    if earliest is None or latest is None:
+        return [(required_from, to_date)]
+
+    ranges: list[tuple[date, date]] = []
+    if required_from < earliest:
+        ranges.append((required_from, earliest))
+    if latest < to_date:
+        ranges.append((latest, to_date))
+    return ranges
+
+
 def refresh_benchmark_levels(
     db: Session,
     *,
@@ -560,7 +579,7 @@ def refresh_benchmark_levels(
     Fetches from the earliest required date based on folio holding periods,
     reusing already stored TRI data and fetching only missing or newer dates.
     """
-    from mfd_dashboard.tri_fetcher import NseTriFetcher
+    from mfd_dashboard.tri_fetcher import NseTriFetcher, TriFetchError
     from mfd_dashboard.benchmark_mappings import (
         DEFAULT_BENCHMARK,
         available_benchmark_names,
@@ -614,32 +633,52 @@ def refresh_benchmark_levels(
     # to ensure we get the previous trading day if holding period starts on weekend/holiday
     fetched_data = {}
     errors: list[dict[str, Any]] = []
-    total_created = 0
-    total_updated = 0
-    total_skipped = 0
-    FETCH_BUFFER_DAYS = 10
-
-    for bench_name in supported:
-        # Use earliest required date minus buffer to ensure we get the previous trading day
-        from_date = benchmark_earliest_date.get(bench_name, to_date - timedelta(days=365 * years))
-        if from_date > to_date:
-            from_date = to_date - timedelta(days=365 * years)
-        from_date = from_date - timedelta(days=FETCH_BUFFER_DAYS)
-        logger.info("Fetching TRI for %s from %s to %s", bench_name, from_date, to_date)
-        
-        try:
-            rows = fetcher.fetch_tri_history(bench_name, from_date, to_date)
-            if rows:
-                fetched_data[bench_name] = rows
-        except TriFetchError as e:
-            logger.error("Failed to fetch TRI for %s: %s", bench_name, e)
-            errors.append({"benchmark": bench_name, "error": str(e)})
-
-    # Store in database - only insert new dates, update existing if different
-    now = datetime.now(timezone.utc)
+    covered_current: list[str] = []
     created = 0
     updated = 0
     skipped = 0
+    FETCH_BUFFER_DAYS = 10
+
+    for bench_name in supported:
+        from_date = benchmark_earliest_date.get(
+            bench_name, to_date - timedelta(days=365 * years)
+        )
+        if from_date > to_date:
+            from_date = to_date - timedelta(days=365 * years)
+        from_date = from_date - timedelta(days=FETCH_BUFFER_DAYS)
+
+        key = normalize_header(bench_name)
+        earliest, latest = db.execute(
+            select(
+                func.min(BenchmarkLevel.level_date),
+                func.max(BenchmarkLevel.level_date),
+            ).where(BenchmarkLevel.benchmark_name_key == key)
+        ).one()
+
+        ranges = _refresh_fetch_ranges(from_date, to_date, earliest, latest)
+        if not ranges:
+            covered_current.append(bench_name)
+            continue
+
+        collected: dict[date, float] = {}
+        try:
+            for range_start, range_end in ranges:
+                logger.info(
+                    "Fetching TRI for %s from %s to %s",
+                    bench_name,
+                    range_start,
+                    range_end,
+                )
+                rows = fetcher.fetch_tri_history(bench_name, range_start, range_end)
+                for row_date, level in rows:
+                    collected[row_date] = level
+        except TriFetchError as e:
+            logger.error("Failed to fetch TRI for %s: %s", bench_name, e)
+            errors.append({"benchmark": bench_name, "error": str(e)})
+            continue
+
+        if collected:
+            fetched_data[bench_name] = sorted(collected.items())
 
     for benchmark_name, rows in fetched_data.items():
         if not rows:
@@ -656,10 +695,11 @@ def refresh_benchmark_levels(
         existing = {(item.level_date): item for item in existing_items}
 
         for row_date, level in rows:
+            decimal_level = Decimal(str(level))
             if row_date in existing:
                 item = existing[row_date]
-                if item.level != level:
-                    item.level = level
+                if item.level != decimal_level:
+                    item.level = decimal_level
                     item.imported_at = datetime.now(timezone.utc)
                     updated += 1
                 else:
@@ -669,7 +709,7 @@ def refresh_benchmark_levels(
                     benchmark_name=benchmark_name,
                     benchmark_name_key=key,
                     level_date=row_date,
-                    level=level,
+                    level=decimal_level,
                     source_file="nse_tri_auto",
                     imported_at=datetime.now(timezone.utc),
                 ))
@@ -678,12 +718,13 @@ def refresh_benchmark_levels(
     db.commit()
 
     # Return summary with progress info
+    succeeded = len(fetched_data) + len(covered_current)
     return {
         "attempted": len(supported),
-        "succeeded": len(fetched_data),
-        "failed": len(supported) - len(fetched_data),
+        "succeeded": succeeded,
+        "failed": len(supported) - succeeded,
         "unsupported": unsupported,
-        "benchmarks": list(fetched_data.keys()),
+        "benchmarks": list(fetched_data.keys()) + covered_current,
         "date_range": {
             "from": min((benchmark_earliest_date.get(b, to_date - timedelta(days=365 * years)) for b in supported), default=to_date).isoformat() if supported else to_date.isoformat(),
             "to": date.today().isoformat(),

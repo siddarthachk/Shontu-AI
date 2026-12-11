@@ -11,7 +11,7 @@ import {
 import type { FolioDetail } from "@/lib/types";
 
 function comparisonDetail(folio: FolioDetail) {
-  if (folio.benchmark_comparison_status === "available") {
+  if (folio.benchmark_availability_status === "available") {
     if (folio.benchmark_difference === null) {
       return { tone: "slate" as const, label: "Not available" };
     }
@@ -48,7 +48,8 @@ function comparisonMethodLabel(folio: FolioDetail): string {
 function benchmarkReturnLabel(folio: FolioDetail): string {
   if (folio.benchmark_return_type === "absolute") return "Benchmark return";
   if (folio.benchmark_return_type === "xirr") return "Benchmark XIRR";
-  return "Benchmark return / XIRR";
+  if (folio.benchmark_return_type === "cagr") return "Benchmark CAGR";
+  return "Benchmark return";
 }
 
 function plainEnglishStatus(folio: FolioDetail) {
@@ -58,19 +59,25 @@ function plainEnglishStatus(folio: FolioDetail) {
       text: "Folio current value is missing.",
     };
   }
-  if (folio.benchmark_comparison_status === "mapping_missing") {
+  if (folio.benchmark_availability_status === "unmapped") {
     return {
       tone: "amber" as const,
       text: "Needs review: no benchmark mapping is saved for this scheme.",
     };
   }
-  if (folio.benchmark_comparison_status === "mapping_needs_review") {
+  if (folio.benchmark_availability_status === "no_valuation") {
     return {
       tone: "amber" as const,
-      text: "Needs review: the benchmark mapping is automatic and has not been approved.",
+      text: "Needs review: no client Portfolio Valuation found.",
     };
   }
-  if (folio.benchmark_comparison_status === "levels_missing") {
+  if (folio.benchmark_availability_status === "insufficient_history") {
+    return {
+      tone: "amber" as const,
+      text: "Needs review: no usable transaction history or holding period.",
+    };
+  }
+  if (folio.benchmark_availability_status === "data_not_available") {
     const count = folio.benchmark_missing_date_count ?? 0;
     return {
       tone: "amber" as const,
@@ -80,25 +87,13 @@ function plainEnglishStatus(folio: FolioDetail) {
           : "Not available: local benchmark levels are missing for this comparison.",
     };
   }
-  if (folio.benchmark_comparison_status === "no_transactions") {
-    return {
-      tone: "slate" as const,
-      text: "Not available: this folio has no dated transaction cash flows.",
-    };
-  }
-  if (
-    folio.benchmark_comparison_status === "xirr_unavailable" ||
-    folio.benchmark_comparison_status === "folio_return_unavailable"
-  ) {
-    return {
-      tone: "slate" as const,
-      text: "Not available: a return could not be calculated from the available dates and values.",
-    };
-  }
-  if (
-    folio.benchmark_comparison_status === "available" &&
-    folio.benchmark_difference !== null
-  ) {
+  if (folio.benchmark_availability_status === "available") {
+    if (folio.benchmark_difference === null) {
+      return {
+        tone: "slate" as const,
+        text: "Comparison is not available for this folio.",
+      };
+    }
     const difference = Math.abs(folio.benchmark_difference).toFixed(2);
     if (folio.benchmark_difference > 0) {
       return {
@@ -262,6 +257,17 @@ export default function FolioDetailDialog({
                 ? `From ${formatDate(folio.first_investment_date)}`
                 : undefined
             }
+          />
+          <DetailItem
+            label="Holding period source"
+            value={
+              folio.holding_period_source === "transactions"
+                ? "From transactions"
+                : folio.holding_period_source === "valuation"
+                ? "From valuation (avg_holding_days)"
+                : "Not available"
+            }
+            valueClass="text-parchment-200"
           />
           <DetailItem
             label="Absolute return"

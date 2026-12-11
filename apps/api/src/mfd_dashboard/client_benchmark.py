@@ -8,6 +8,7 @@ from folio transactions.
 from __future__ import annotations
 
 from datetime import date, timedelta
+from math import log
 from statistics import fmean
 from typing import Any
 
@@ -29,6 +30,29 @@ NEEDS_REVIEW_STATUSES = {
 def _average(values: list[float | None]) -> float | None:
     present = [float(value) for value in values if value is not None]
     return round(fmean(present), 4) if present else None
+
+
+def _derive_cagr_from_absolute_return(
+    absolute_return: float | None,
+    holding_days: int | None,
+) -> float | None:
+    """Derive CAGR from absolute return percentage and holding period in days.
+
+    CAGR = ((1 + abs_return/100) ** (365.25 / days)) - 1) * 100
+
+    Guards: days > 0, factor > 0.
+    """
+    if absolute_return is None or holding_days is None or holding_days <= 0:
+        return None
+    factor = 1.0 + absolute_return / 100.0
+    if factor <= 0:
+        return None
+    try:
+        years = holding_days / 365.25
+        cagr = (factor ** (1.0 / years) - 1.0) * 100.0
+        return round(cagr, 2)
+    except (OverflowError, ZeroDivisionError, ValueError):
+        return None
 
 
 def _calculate_benchmark_cagr(
@@ -249,8 +273,23 @@ def get_client_benchmark_comparison(db: Session) -> dict[str, Any]:
 
         levels = benchmark_levels.get(benchmark_key, {})
 
-        # Determine client return (prefer CAGR, fallback to absolute_return)
-        client_return = float(valuation.cagr) if valuation.cagr is not None else float(valuation.absolute_return) if valuation.absolute_return is not None else None
+        # Determine client return (prefer CAGR, fallback to absolute_return,
+        # derive CAGR from absolute_return when CAGR missing but holding period exists)
+        client_return = None
+        client_return_source = "valuation_cagr"
+        if valuation.cagr is not None:
+            client_return = float(valuation.cagr)
+            client_return_source = "valuation_cagr"
+        elif valuation.absolute_return is not None:
+            abs_ret = float(valuation.absolute_return)
+            derived = _derive_cagr_from_absolute_return(abs_ret, valuation.avg_holding_days)
+            if derived is not None:
+                client_return = derived
+                client_return_source = "derived_from_absolute_return"
+            else:
+                # Fallback: use absolute_return directly for comparison
+                client_return = abs_ret
+                client_return_source = "valuation_absolute_return"
 
         if client_return is None:
             client_comparisons.append({
@@ -339,6 +378,7 @@ def get_client_benchmark_comparison(db: Session) -> dict[str, Any]:
             "benchmark_name": benchmark_name,
             "benchmark_return": benchmark_return,
             "benchmark_return_source": benchmark_return_source,
+            "client_return_source": client_return_source,
             "difference": difference,
             "performance": performance,
             "comparison_note": None,

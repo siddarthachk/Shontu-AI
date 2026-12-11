@@ -31,6 +31,31 @@ VALID_GROSS_TYPES = {"purchase", "sip", "switch_in"}
 VALID_OUTFLOW_TYPES = {"redemption", "switch_out"}
 
 
+def _has_nearest_previous(required: date, available: set[date]) -> bool:
+    """Return True if an available date exists on or before the required date."""
+    for d in sorted(available):
+        if d <= required:
+            return True
+    return False
+
+
+def _missing_nearest_previous(required: set[date], available: set[date]) -> list[date]:
+    """Return required dates that have no nearest-previous available level."""
+    missing = []
+    if not available:
+        return sorted(required)
+    available_sorted = sorted(available)
+    for req in sorted(required):
+        found = False
+        for d in available_sorted:
+            if d <= req:
+                found = True
+                break
+        if not found:
+            missing.append(req)
+    return missing
+
+
 def _latest_batch(db: Session) -> UploadBatch | None:
     return db.scalars(
         select(UploadBatch).order_by(UploadBatch.id.desc()).limit(1)
@@ -98,7 +123,7 @@ def _status_for(
         return "no_transactions"
     if not available_dates:
         return "no_levels"
-    if required_dates - available_dates:
+    if _missing_nearest_previous(required_dates, available_dates):
         return "missing_dates"
     return "covered"
 
@@ -194,7 +219,7 @@ def build_benchmark_coverage(db: Session) -> dict[str, Any]:
 
         benchmark_key = normalize_header(benchmark_name)
         available = set(levels.get(benchmark_key, {}))
-        missing = sorted(required - available)
+        missing = _missing_nearest_previous(required, available)
         method = (
             "point_to_point"
             if methods == {"point_to_point"}
@@ -285,7 +310,7 @@ def build_benchmark_coverage(db: Session) -> dict[str, Any]:
     for row in series.values():
         required = set(row["required_dates"])
         available = set(row["available_dates"])
-        missing = sorted(required - available)
+        missing = _missing_nearest_previous(required, available)
         if not required:
             status = "no_required_dates"
         elif not missing:
