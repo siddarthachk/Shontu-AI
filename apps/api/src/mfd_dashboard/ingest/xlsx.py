@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, TextIO
 
 from openpyxl import load_workbook
 
@@ -230,6 +230,56 @@ def _open_workbook(source: FileSource, file_name: str):
         ) from exc
 
 
+def _csv_encoding_for_head(head: bytes) -> str | None:
+    """Return a BOM-selected encoding for a CSV head, if one is present."""
+
+    if head.startswith(b"\xff\xfe") or head.startswith(b"\xfe\xff"):
+        return "utf-16"
+    if head.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    return None
+
+
+def _open_text_csv(path: Path, file_name: str) -> TextIO:
+    """Open a path-backed CSV as text without leaking the probe handle."""
+
+    try:
+        with path.open("rb") as probe:
+            head = probe.read(4)
+    except OSError as exc:
+        raise WorkbookError(f"{file_name} could not be read.") from exc
+
+    bom_encoding = _csv_encoding_for_head(head)
+    if bom_encoding is not None:
+        try:
+            return path.open("r", encoding=bom_encoding, newline="")
+        except OSError as exc:
+            raise WorkbookError(f"{file_name} could not be read.") from exc
+
+    handle = path.open("r", encoding="utf-8-sig", newline="")
+    try:
+        handle.read(4096)
+        handle.seek(0)
+        return handle
+    except UnicodeDecodeError:
+        handle.close()
+    # cp1252 maps every byte, so reopening cannot raise a decode error.
+    return path.open("r", encoding="cp1252", newline="")
+
+
+def _decode_csv_bytes(data: bytes, file_name: str) -> str:
+    bom_encoding = _csv_encoding_for_head(data[:4])
+    encodings = [bom_encoding] if bom_encoding else ["utf-8-sig", "cp1252"]
+    for encoding in encodings:
+        try:
+            return data.decode(encoding)  # type: ignore[arg-type]
+        except UnicodeDecodeError:
+            continue
+    raise WorkbookError(
+        f"{file_name} could not be decoded as CSV. Save it as UTF-8 CSV."
+    )
+
+
 def _iter_csv_rows(
     source: FileSource,
     file_name: str,
@@ -239,28 +289,12 @@ def _iter_csv_rows(
     """Stream CSV rows without loading the whole decoded file into memory."""
 
     if isinstance(source, Path):
-        try:
-            handle = source.open("r", encoding="utf-8-sig", newline="")
-            handle.read(4096)
-            handle.seek(0)
-        except UnicodeDecodeError:
-            handle = source.open("r", encoding="cp1252", newline="")
-        except OSError as exc:
-            raise WorkbookError(f"{file_name} could not be read.") from exc
+        handle = _open_text_csv(source, file_name)
         close_handle = True
     else:
         if not source:
             raise WorkbookError(f"{file_name} is empty.")
-        try:
-            text = source.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            try:
-                text = source.decode("cp1252")
-            except UnicodeDecodeError as exc:
-                raise WorkbookError(
-                    f"{file_name} could not be decoded as CSV. Save it as UTF-8 CSV."
-                ) from exc
-        handle = io.StringIO(text, newline="")
+        handle = io.StringIO(_decode_csv_bytes(source, file_name), newline="")
         close_handle = False
 
     try:

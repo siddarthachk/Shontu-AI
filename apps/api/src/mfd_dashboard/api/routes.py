@@ -32,6 +32,7 @@ from mfd_dashboard.benchmark_graph import get_benchmark_graph
 from mfd_dashboard.client_benchmark import get_client_benchmark_comparison
 from mfd_dashboard.benchmark_mappings import (
     accept_benchmark_suggestions,
+    accept_high_confidence_suggestions,
     apply_mapping_import,
     bulk_update_benchmark_mappings,
     export_benchmark_mappings,
@@ -78,15 +79,62 @@ class BenchmarkKeywordMapping(BaseModel):
 
 def _validate_filename(file: UploadFile, label: str) -> tuple[str, str]:
     name = Path(file.filename or "").name
+    if not name:
+        raise HTTPException(status_code=400, detail=f"{label} has no file name.")
     suffix = Path(name).suffix.lower()
     if suffix not in {".xlsx", ".csv"}:
         raise HTTPException(
             status_code=400,
             detail=f"{label} must be an .xlsx or .csv file.",
         )
-    if not name:
-        raise HTTPException(status_code=400, detail=f"{label} has no file name.")
     return name, suffix
+
+
+_XLSX_MAGIC = b"PK\x03\x04"
+_XLSX_EMPTY_MAGIC = b"PK\x05\x06"
+_XLS_LEGACY_MAGIC = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"
+
+
+def _validate_file_signature(
+    name: str,
+    suffix: str,
+    head: bytes,
+    label: str,
+) -> None:
+    """Reject files whose content does not match their extension.
+
+    Catches CSVs renamed to .xlsx, legacy .xls workbooks and other mismatches
+    before the parser spends time on them, and returns a precise message.
+    """
+
+    if suffix == ".xlsx":
+        if head.startswith(_XLS_LEGACY_MAGIC):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{label} looks like a legacy .xls workbook. Re-export it "
+                    "as .xlsx and try again."
+                ),
+            )
+        if not (
+            head.startswith(_XLSX_MAGIC) or head.startswith(_XLSX_EMPTY_MAGIC)
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{name} could not be read as an XLSX workbook. Please "
+                    "upload the original .xlsx file."
+                ),
+            )
+    elif suffix == ".csv":
+        if head.startswith(_XLSX_MAGIC) or head.startswith(_XLS_LEGACY_MAGIC):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{label} is an Excel workbook, not a .csv file. Select an "
+                    ".xlsx file or export a CSV."
+                ),
+            )
 
 
 async def _store_upload(
@@ -101,7 +149,7 @@ async def _store_upload(
     request finishes.
     """
 
-    name, _ = _validate_filename(file, label)
+    name, suffix = _validate_filename(file, label)
     digest = hashlib.sha256()
     size = 0
     try:
@@ -127,13 +175,20 @@ async def _store_upload(
     if size == 0:
         target.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=f"{label} is empty.")
+    try:
+        with target.open("rb") as stored:
+            head = stored.read(8)
+        _validate_file_signature(name, suffix, head, label)
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
     return name, size, digest.hexdigest()
 
 
 async def _read_mapping_upload(file: UploadFile) -> bytes:
     """Read a small mapping file into memory with the same upload limit."""
 
-    name, _ = _validate_filename(file, "Mapping file")
+    name, suffix = _validate_filename(file, "Mapping file")
     chunks: list[bytes] = []
     size = 0
     while True:
@@ -152,7 +207,9 @@ async def _read_mapping_upload(file: UploadFile) -> bytes:
         chunks.append(chunk)
     if size == 0:
         raise HTTPException(status_code=400, detail=f"{name} is empty.")
-    return b"".join(chunks)
+    content = b"".join(chunks)
+    _validate_file_signature(name, suffix, content[:8], "Mapping file")
+    return content
 
 
 def _temporary_upload_dir() -> tempfile.TemporaryDirectory[str]:
@@ -498,40 +555,54 @@ async def import_preview(
     try:
         with _temporary_upload_dir() as temp_dir:
             root = Path(temp_dir)
-            uploads: list[dict] = []
-            for kind, label, file in (
+            slots: list[tuple[str, str, UploadFile]] = [
                 ("clients", "Client Details file", clients_file),
                 ("folios", "Folios file", folios_file),
                 ("portfolio", "Portfolio Valuation file", portfolio_file),
-            ):
-                name, _ = _validate_filename(file, label)
-                target = root / f"{kind}{Path(name).suffix.lower()}"
-                original_name, _, _ = await _store_upload(file, label, target)
-                uploads.append(
-                    {"kind": kind, "name": original_name, "path": target}
-                )
+            ]
             if transactions_file is not None:
-                label = "Transaction Statement file"
-                name, _ = _validate_filename(transactions_file, label)
-                target = root / f"transactions{Path(name).suffix.lower()}"
-                original_name, _, _ = await _store_upload(
-                    transactions_file,
+                slots.append(
+                    (
+                        "transactions",
+                        "Transaction Statement file",
+                        transactions_file,
+                    )
+                )
+
+            uploads: list[dict] = []
+            file_meta: dict[str, dict] = {}
+            seen: dict[str, str] = {}
+            for kind, label, file in slots:
+                name, suffix = _validate_filename(file, label)
+                target = root / f"{kind}{suffix}"
+                original_name, size, digest = await _store_upload(
+                    file,
                     label,
                     target,
                 )
+                if digest in seen:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"{label} is identical to the {seen[digest]}. "
+                            "Select four different InvestWell exports."
+                        ),
+                    )
+                seen[digest] = label
+                file_meta[kind] = {
+                    "name": original_name,
+                    "size": size,
+                    "sha256": digest,
+                }
                 uploads.append(
-                    {
-                        "kind": "transactions",
-                        "name": original_name,
-                        "path": target,
-                    }
+                    {"kind": kind, "name": original_name, "path": target}
                 )
 
             files = {
                 item["kind"]: (item["name"], item["path"])
                 for item in uploads
             }
-            return await run_in_threadpool(preview_import, files)
+            return await run_in_threadpool(preview_import, files, file_meta)
     except WorkbookError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ValueError as exc:

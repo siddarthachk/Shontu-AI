@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 import uuid
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -66,6 +67,7 @@ FILE_LABELS = {
 ONE_RUPEE = Decimal("1.00")
 MAX_STORED_ISSUES = 500
 MAX_PREVIEW_ISSUES = 200
+DEFAULT_PREVIEW_MAX_AGE_SECONDS = 24 * 60 * 60
 _FILENAME_DATE_RE = re.compile(
     r"(?<!\d)(\d{1,2})[-_/.](\d{1,2})[-_/.](\d{2,4})(?!\d)|"
     r"(?<!\d)(\d{4})[-_/.](\d{1,2})[-_/.](\d{1,2})(?!\d)"
@@ -842,7 +844,13 @@ def parse_file(source: FileSource, name: str, kind: str) -> ParsedFile:
     return _parse_transactions(table, name)
 
 
-def _file_info(name: str, source: FileSource) -> dict[str, Any]:
+def _file_info(
+    name: str,
+    source: FileSource,
+    meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if meta is not None:
+        return dict(meta)
     if isinstance(source, Path):
         size = source.stat().st_size
         digest = hashlib.sha256()
@@ -1205,6 +1213,7 @@ def _client_matching_summary(
 def _build_plan(
     parsed: dict[str, ParsedFile],
     files: dict[str, tuple[str, FileSource]],
+    file_meta: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     clients: list[ParsedClient] = parsed["clients"].records
     issues: list[Issue] = [
@@ -1944,7 +1953,11 @@ def _build_plan(
         "transactions_supplied": parsed["transactions"].supplied,
         "files": {
             kind: (
-                _file_info(files[kind][0], files[kind][1])
+                _file_info(
+                    files[kind][0],
+                    files[kind][1],
+                    (file_meta or {}).get(kind),
+                )
                 if kind in files
                 else None
             )
@@ -2007,7 +2020,10 @@ def _build_plan(
     }
 
 
-def build_preview(files: dict[str, tuple[str, FileSource]]) -> dict[str, Any]:
+def build_preview(
+    files: dict[str, tuple[str, FileSource]],
+    file_meta: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     missing = [kind for kind in REQUIRED_KINDS if kind not in files]
     if missing:
         labels = ", ".join(FILE_LABELS[kind] for kind in missing)
@@ -2028,7 +2044,7 @@ def build_preview(files: dict[str, tuple[str, FileSource]]) -> dict[str, Any]:
             detected=detected,
             supplied=False,
         )
-    return _build_plan(parsed, files)
+    return _build_plan(parsed, files, file_meta)
 
 
 PREVIEW_HEAVY_KEYS = {
@@ -2075,8 +2091,11 @@ def public_preview(plan: dict[str, Any]) -> dict[str, Any]:
     return public
 
 
-def preview_import(files: dict[str, tuple[str, FileSource]]) -> dict[str, Any]:
-    plan = build_preview(files)
+def preview_import(
+    files: dict[str, tuple[str, FileSource]],
+    file_meta: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    plan = build_preview(files, file_meta)
     PREVIEWS_DIR.mkdir(parents=True, exist_ok=True)
     path = PREVIEWS_DIR / f"{plan['import_id']}.json"
     path.write_text(
@@ -2084,6 +2103,29 @@ def preview_import(files: dict[str, tuple[str, FileSource]]) -> dict[str, Any]:
         encoding="utf-8",
     )
     return public_preview(plan)
+
+
+def prune_stale_previews(
+    max_age_seconds: float = DEFAULT_PREVIEW_MAX_AGE_SECONDS,
+) -> int:
+    """Delete stored preview plans older than ``max_age_seconds``.
+
+    Previews are kept briefly after confirmation so a duplicate confirm still
+    returns a clear conflict; this keeps the folder from growing forever.
+    """
+
+    if not PREVIEWS_DIR.exists():
+        return 0
+    now = time.time()
+    removed = 0
+    for path in PREVIEWS_DIR.glob("*.json"):
+        try:
+            if now - path.stat().st_mtime > max_age_seconds:
+                path.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def _load_plan(import_id: str) -> tuple[Path, dict[str, Any]]:
@@ -2195,19 +2237,51 @@ def _restore_scheme_benchmarks(
 
 def confirm_import(db: Session, import_id: str) -> dict[str, Any]:
     path, plan = _load_plan(import_id)
-    if plan.get("status") == "confirmed":
+    status = plan.get("status")
+    if status == "confirmed":
         raise ValueError("This preview has already been confirmed.")
+    if status == "confirming":
+        raise ValueError(
+            "This preview is already being confirmed. Please wait or preview "
+            "the files again."
+        )
     if not plan.get("can_confirm"):
         raise ValueError("The preview has errors and cannot be confirmed.")
+    if not plan.get("report_date"):
+        raise ValueError(
+            "This import preview is damaged or incomplete. Preview the files "
+            "again."
+        )
+
+    required_keys = (
+        "import_id",
+        "files",
+        "counts",
+        "clients",
+        "schemes",
+        "folios",
+        "valuations",
+    )
+    if any(key not in plan for key in required_keys):
+        raise ValueError(
+            "This import preview is damaged or incomplete. Preview the files "
+            "again."
+        )
 
     report_date = date.fromisoformat(plan["report_date"])
     files = plan["files"]
     counts = plan["counts"]
 
-    # Preserve all scheme benchmark mappings before clearing snapshot
-    preserved_mappings = _preserve_scheme_benchmarks(db)
+    # Claim the preview so a concurrent confirm cannot save it twice.
+    plan["status"] = "confirming"
+    path.write_text(
+        json.dumps(plan, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
     try:
+        # Preserve all scheme benchmark mappings before clearing snapshot
+        preserved_mappings = _preserve_scheme_benchmarks(db)
         _clear_snapshot(db)
 
         batch = UploadBatch(
@@ -2487,6 +2561,14 @@ def confirm_import(db: Session, import_id: str) -> dict[str, Any]:
         path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
         db.rollback()
+        plan["status"] = "preview"
+        try:
+            path.write_text(
+                json.dumps(plan, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
         raise
 
     return {

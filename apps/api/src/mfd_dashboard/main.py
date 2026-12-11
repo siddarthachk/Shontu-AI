@@ -68,6 +68,9 @@ def _seed_default_schemes() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     ensure_directories()
+    from mfd_dashboard.ingest.service import prune_stale_previews
+
+    prune_stale_previews()
     init_db()
     _seed_default_schemes()
     yield
